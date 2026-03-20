@@ -1,148 +1,100 @@
-// const mongoose = require("mongoose");
-// const Task = require("../models/Taskmodel");
-
-// const ensureDatabaseConnection = (res) => {
-//   if (mongoose.connection.readyState !== 1) {
-//     res.status(503).json({
-//       message:
-//         "Database connect nahi ho raha. MongoDB Atlas me current IP whitelist karo, phir backend restart karo.",
-//     });
-//     return false;
-//   }
-
-//   return true;
-// };
-
-// exports.getTask = async (req, res) => {
-//   try {
-//     if (!ensureDatabaseConnection(res)) return;
-
-//     const tasks = await Task.find().sort({ createdAt: -1 });
-//     return res.json(tasks);
-//   } catch (err) {
-//     return res.status(500).json({ message: err.message });
-//   }
-// };
-
-// exports.createTask = async (req, res) => {
-//   try {
-//     if (!ensureDatabaseConnection(res)) return;
-
-//     const { title, description, dueDate } = req.body;
-
-//     if (!title?.trim()) {
-//       return res.status(400).json({ message: "Title is required" });
-//     }
-
-//     const newTask = new Task({
-//       title: title.trim(),
-//       description: description?.trim() || "",
-//       dueDate: dueDate || null,
-//     });
-
-//     const savedTask = await newTask.save();
-//     return res.status(201).json(savedTask);
-//   } catch (err) {
-//     return res.status(500).json({ message: err.message });
-//   }
-// };
-
-// exports.updateTask = async (req, res) => {
-//   try {
-//     if (!ensureDatabaseConnection(res)) return;
-
-//     const { id } = req.params;
-
-//     const updatedTask = await Task.findByIdAndUpdate(id, req.body, {
-//       new: true,
-//     });
-
-//     if (!updatedTask) {
-//       return res.status(404).json({ message: "Task not found" });
-//     }
-
-//     return res.status(200).json(updatedTask);
-//   } catch (err) {
-//     return res.status(500).json({ message: err.message });
-//   }
-// };
-
-// exports.deleteTask = async (req, res) => {
-//   try {
-//     if (!ensureDatabaseConnection(res)) return;
-
-//     const { id } = req.params;
-
-//     const deletedTask = await Task.findByIdAndDelete(id);
-
-//     if (!deletedTask) {
-//       return res.status(404).json({ message: "Task not found" });
-//     }
-
-//     return res.status(200).json({ message: "Task deleted successfully" });
-//   } catch (err) {
-//     return res.status(500).json({ message: err.message });
-//   }
-// };
-
-// exports.importTask = async (req, res) => {
-//   try {
-//     if (!ensureDatabaseConnection(res)) return;
-
-//     const { sheetUrl } = req.body;
-
-//     if (!sheetUrl || !sheetUrl.includes("docs.google.com")) {
-//       return res.status(400).json({ message: "Invalid Google Sheets link" });
-//     }
-
-//     const sheetId = sheetUrl.split("/d/")[1]?.split("/")[0];
-
-//     if (!sheetId) {
-//       return res.status(400).json({ message: "Invalid Sheet ID" });
-//     }
-
-//     const csvUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv`;
-//     const response = await fetch(csvUrl);
-
-//     if (!response.ok) {
-//       return res.status(400).json({ message: "Unable to fetch Google Sheet" });
-//     }
-
-//     const csvText = await response.text();
-//     const rows = csvText.split("\n").slice(1);
-//     let importedCount = 0;
-
-//     for (const row of rows) {
-//       const [title, description, dueDate] = row.split(",");
-
-//       if (!title?.trim()) {
-//         continue;
-//       }
-
-//       const exists = await Task.findOne({ title: title.trim(), sheetId });
-
-//       if (!exists) {
-//         await Task.create({
-//           title: title.trim(),
-//           description: description?.trim() || "",
-//           dueDate: dueDate ? new Date(dueDate) : null,
-//           source: "google-sheet",
-//           sheetId,
-//         });
-
-//         importedCount += 1;
-//       }
-//     }
-
-//     return res.status(200).json({
-//       message: "Tasks imported successfully",
-//       importedCount,
-//     });
-//   } catch (err) {
-//     return res.status(500).json({ message: err.message });
-//   }
-// };
 const Task = require("../models/Taskmodel");
+
+const splitCsvRow = (row = "") =>
+    row
+        .split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/)
+        .map((value) => value.trim().replace(/^"|"$/g, "").replace(/""/g, '"'));
+
+const parseCsvText = (csvText = "") => {
+    const normalizedRows = csvText
+        .replace(/^\uFEFF/, "")
+        .split(/\r?\n/)
+        .filter((row) => row.trim());
+
+    if (normalizedRows.length <= 1) {
+        return [];
+    }
+
+    return normalizedRows.slice(1).map(splitCsvRow);
+};
+
+const extractSheetDetails = (sheetUrl) => {
+    try {
+        const parsedUrl = new URL(sheetUrl);
+
+        if (!parsedUrl.hostname.includes("docs.google.com")) {
+            return null;
+        }
+
+        const isPublishedCsvLink =
+            parsedUrl.pathname.includes("/spreadsheets/d/e/") &&
+            (parsedUrl.searchParams.get("output") === "csv" ||
+                parsedUrl.pathname.endsWith("/pub"));
+
+        if (isPublishedCsvLink) {
+            parsedUrl.searchParams.set("output", "csv");
+
+            return {
+                type: "published-csv",
+                sheetId: null,
+                gid: "",
+                csvUrl: parsedUrl.toString(),
+            };
+        }
+
+        const match = parsedUrl.pathname.match(/\/spreadsheets\/d\/([^/]+)/);
+        if (!match?.[1]) {
+            return null;
+        }
+
+        const gidFromSearch = parsedUrl.searchParams.get("gid");
+        const gidFromHash = parsedUrl.hash.includes("gid=")
+            ? parsedUrl.hash.split("gid=")[1]?.split("&")[0]
+            : "";
+
+        return {
+            type: "sheet",
+            sheetId: match[1],
+            gid: gidFromSearch || gidFromHash || "",
+            csvUrl: null,
+        };
+    } catch (error) {
+        return null;
+    }
+};
+
+const buildCsvUrl = ({ type, sheetId, gid, csvUrl }) => {
+    if (type === "published-csv") {
+        return csvUrl;
+    }
+
+    return gid
+        ? `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid}`
+        : `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv`;
+};
+
+const parseDueDateValue = (value) => {
+    if (!value) {
+        return null;
+    }
+
+    const trimmedValue = value.trim();
+    const ddmmyyyyMatch = trimmedValue.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+
+    if (ddmmyyyyMatch) {
+        const [, day, month, year] = ddmmyyyyMatch;
+        const parsedDate = new Date(
+            Number(year),
+            Number(month) - 1,
+            Number(day)
+        );
+
+        return Number.isNaN(parsedDate.getTime()) ? null : parsedDate;
+    }
+
+    const parsedDate = new Date(trimmedValue);
+    return Number.isNaN(parsedDate.getTime()) ? null : parsedDate;
+};
 
 // ✅ GET ALL TASKS
 exports.getTask = async (req, res) => {
@@ -221,35 +173,55 @@ exports.importTask = async (req, res) => {
             return res.status(400).json({ message: "Invalid Google Sheets link" });
         }
 
-        const sheetId = sheetUrl.split("/d/")[1]?.split("/")[0];
+        const sheetDetails = extractSheetDetails(sheetUrl);
 
-        if (!sheetId) {
-            return res.status(400).json({ message: "Invalid Sheet ID" });
+        if (!sheetDetails || (sheetDetails.type === "sheet" && !sheetDetails.sheetId)) {
+            return res.status(400).json({ message: "Invalid Google Sheet link" });
         }
 
-        const csvUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv`;
+        const csvUrl = buildCsvUrl(sheetDetails);
 
         const response = await fetch(csvUrl);
 
         if (!response.ok) {
-            return res.status(400).json({ message: "Unable to fetch Google Sheet" });
+            return res.status(400).json({
+                message:
+                    "Unable to fetch Google Sheet. Sheet ko 'Anyone with the link can view' karo ya published CSV link use karo.",
+            });
         }
 
         const csvText = await response.text();
-        const rows = csvText.split("\n").slice(1);
+        if (
+            !csvText.trim() ||
+            csvText.includes("<!DOCTYPE html>") ||
+            csvText.includes("<html")
+        ) {
+            return res.status(400).json({
+                message:
+                    "Google Sheet ka CSV data nahi mila. Sheet sharing ko public view par set karo.",
+            });
+        }
+
+        const rows = parseCsvText(csvText);
 
         let importedCount = 0;
 
         for (const row of rows) {
-            const [title, description, dueDate] = row.split(",");
+            const [title, description, dueDate] = row;
 
             if (!title || !title.trim()) continue;
+
+            const exists = await Task.findOne({ title: title.trim() });
+            if (exists) continue;
+
+            const parsedDueDate = parseDueDateValue(dueDate);
 
             await Task.create({
                 title: title.trim(),
                 description: description?.trim() || "",
-                dueDate: dueDate ? new Date(dueDate) : null,
+                dueDate: parsedDueDate,
                 source: "google-sheet",
+                sheetId: sheetDetails.sheetId,
             });
 
             importedCount++;
@@ -258,6 +230,7 @@ exports.importTask = async (req, res) => {
         res.status(200).json({
             message: "Tasks imported successfully",
             importedCount,
+            fetchedFrom: csvUrl,
         });
     } catch (err) {
         res.status(500).json({ message: err.message });
